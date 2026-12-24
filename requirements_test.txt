@@ -1,2 +1,4 @@
 pytest-homeassistant-custom-component==0.13.357
 pyflakes
+# The test tools above need habluetooth.util.recover_adapter, gone in newer versions.
+habluetooth==7.1.2
