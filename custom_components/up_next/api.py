@@ -51,7 +51,7 @@ query Show($id: ID!, $country: Country!, $language: Language!) {
       seasons {
         content(country: $country, language: $language) { seasonNumber }
         episodes {
-          content(country: $country, language: $language) { episodeNumber title }
+          content(country: $country, language: $language) { episodeNumber title runtime }
           offers(country: $country, platform: WEB) {
             monetizationType standardWebURL package { technicalName }
           }
@@ -282,7 +282,10 @@ class Catalog:
                 enum = ec.get("episodeNumber")
                 if enum is None:
                     continue
-                ep = Episode(season=int(snum), episode=int(enum), title=ec.get("title"))
+                ep = Episode(
+                    season=int(snum), episode=int(enum), title=ec.get("title"),
+                    runtime=ec.get("runtime") or None,
+                )
                 for offer in raw.get("offers") or []:
                     if offer.get("monetizationType") in _PAID and offer.get("standardWebURL"):
                         ep.links.setdefault(
@@ -347,7 +350,8 @@ class Catalog:
             if key in by_key:
                 by_key[key].airstamp = stamp
                 by_key[key].title = by_key[key].title or raw.get("name")
-                by_key[key].runtime = runtime
+                # JustWatch has real lengths; TVmaze often just the time slot (60).
+                by_key[key].runtime = by_key[key].runtime or runtime
             else:
                 ep = Episode(season=key[0], episode=key[1], title=raw.get("name"), airstamp=stamp,
                              runtime=runtime)

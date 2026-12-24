@@ -14,10 +14,11 @@ from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import device_registry as dr, entity_registry as er
 from homeassistant.util import dt as dt_util
 
-from custom_components.up_next.api import CatalogError, Episode, SearchResult, ShowData
+from custom_components.up_next.api import Catalog, CatalogError, Episode, SearchResult, ShowData
 from custom_components.up_next.const import DOMAIN
 
 NOW = dt_util.utcnow()
+REAL_SHOW = Catalog.show  # the catalog fixture replaces it
 
 
 def lasso() -> ShowData:
@@ -643,6 +644,92 @@ async def test_netflix_counts_playing_time(hass: HomeAssistant, atv, freezer) ->
     mgr._tick(dt_util.utcnow())
     assert show.last_watched == (1, 1)
     assert show.in_progress == (1, 2)  # autoplay carries on to the next one
+
+
+# The Man in the High Castle: real lengths of season 3, then season 4.
+CASTLE = {3: [70, 52, 58, 53, 54, 56, 58, 49, 53, 57],
+          4: [57, 60, 45, 47, 50, 46, 45, 49, 50, 58]}
+
+
+@pytest.mark.parametrize("listed", ["real", "slot"])
+@pytest.mark.parametrize("skipped", [0, 2, 4])
+async def test_netflix_leftover_minutes_never_skip_an_episode(
+    hass: HomeAssistant, atv, listed, skipped
+) -> None:
+    """One episode a night: S4E1 follows the season 3 finale (it used to say S4E2)."""
+    link = {"netflix": "https://www.netflix.com/title/1"}
+    show_data = ShowData("Castle", None, link, [
+        Episode(s, i, None, link, NOW - timedelta(days=900),
+                runtime=length if listed == "real" else 60)
+        for s, lengths in CASTLE.items() for i, length in enumerate(lengths, 1)
+    ], "Ended", {3: 10, 4: 10})
+    async_mock_service(hass, "media_player", "turn_on")
+    with patch.dict(CATALOG, {"ts3": lambda: show_data}):
+        entry = await setup(hass, [sub("Castle", "ts3", [2, 10])])
+        show = tracker(entry, "Castle")
+        mgr = entry.runtime_data
+        with patch.object(mgr, "_launch", AsyncMock()):
+            for season, lengths in CASTLE.items():
+                for number, length in enumerate(lengths, 1):
+                    if listed == "slot" and length - skipped < 60 * 0.85:
+                        # Listed far too long: can't be detected; you'd correct it by hand.
+                        show.set_next(season, number)
+                        await mgr.async_play(show)
+                        show.mark_watched((season, number))
+                        continue
+                    nxt = await mgr.async_play(show)
+                    assert nxt.episode.key == (season, number)
+                    for _ in range(length - skipped):
+                        show.add_playtime(60)
+                    assert show.last_watched == (season, number)
+
+
+async def test_netflix_resume_keeps_minutes_and_binge_keeps_up(hass: HomeAssistant, atv) -> None:
+    entry = await setup(hass, [sub("Silo", "ts2", [1, 0])])
+    show = tracker(entry, "Silo")
+    for ep in show.data.episodes:
+        ep.runtime = 50
+    with patch.object(entry.runtime_data, "_launch", AsyncMock()):
+        await entry.runtime_data.async_play(show)
+        show.add_playtime(20 * 60)
+        await entry.runtime_data.async_play(show)  # resume the next day
+        show.add_playtime(23 * 60)
+        assert show.last_watched == (1, 1)  # 20 + 23 of 50 min
+        show.add_playtime((5 + 25) * 60)  # the rest, then half of the next by autoplay
+        assert show.in_progress == (1, 2)
+        await entry.runtime_data.async_play(show)  # resume that one
+        show.add_playtime(20 * 60)
+        assert show.last_watched == (1, 2)
+
+
+async def test_correcting_position_clears_minutes(hass: HomeAssistant, atv) -> None:
+    entry = await setup(hass, [sub("Silo", "ts2", [1, 0])])
+    show = tracker(entry, "Silo")
+    show._set(in_progress=(1, 1))
+    show.add_playtime(20 * 60)
+    show.set_next(1, 1)
+    assert "played_s" not in show._p
+
+
+async def test_justwatch_runtime_beats_tvmaze() -> None:
+    cat = Catalog(None, "NL", "en")
+    node = {"content": {"title": "X", "externalIds": {"imdbId": "tt9"}}, "seasons": [
+        {"content": {"seasonNumber": 1}, "episodes": [
+            {"content": {"episodeNumber": 1, "title": "A", "runtime": 52}},
+            {"content": {"episodeNumber": 2, "title": "B", "runtime": 0}},
+        ]}]}
+
+    async def tvmaze(path, params=None):  # noqa: ANN001
+        if path.startswith("/lookup"):
+            return {"id": 1, "status": "Ended"}
+        if path.endswith("/seasons"):
+            return []
+        return [{"season": 1, "number": n, "name": "x", "runtime": 60} for n in (1, 2)]
+
+    with patch.object(cat, "_jw", AsyncMock(return_value={"node": node})), \
+         patch.object(cat, "_tvmaze", tvmaze):
+        data = await REAL_SHOW(cat, "ts9")
+    assert [e.runtime for e in data.episodes] == [52, 60]
 
 
 async def test_netflix_typing_survives_flickering_focus(hass: HomeAssistant, atv) -> None:

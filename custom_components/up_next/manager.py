@@ -60,6 +60,10 @@ BREAK_DAYS = 14
 WAKE_SETTLE = 3  # seconds after waking the Apple TV (home screen + TV input switch)
 # Apps that report nothing (Netflix): count playing time against the episode's length.
 DEFAULT_RUNTIME = 45  # minutes, when the catalog doesn't know
+# When autoplay moves on: a bit before the full length, as the credits often get skipped.
+EPISODE_END = 0.95
+# An episode only autoplay reached counts as really begun from this fraction on.
+BEGUN_FRACTION = 0.2
 STEP_TIMEOUT = 25  # seconds; a stuck Apple TV call must not block the play button forever
 QUICK_KEY_DELAY = 0.15  # seconds between presses when moving around inside an app
 SEARCH_TIMEOUT = 75  # seconds for the whole search step, including one restart
@@ -213,6 +217,7 @@ class ShowTracker:
     def set_last_watched(self, key: tuple[int, int] | None) -> None:
         self._p.pop("start", None)
         self._p["last_watched"] = list(key) if key else None  # explicit None: "nothing yet"
+        self._clear_playtime()
         self._set(in_progress=None, started_at=None)
 
     def set_next(self, season: int, episode: int) -> None:
@@ -363,12 +368,14 @@ class ShowTracker:
         if self._p.get("played_ep") != list(key):
             self._p["played_ep"] = list(key)
             self._p["played_s"] = 0.0
+            self._p["played_auto"] = False
         self._p["played_s"] = self._p.get("played_s", 0.0) + seconds
         need = self.runtime(key) * 60
         if self._p["played_s"] < need * WATCHED_FRACTION:
             self.manager.save()
             return False
-        extra = max(0.0, self._p["played_s"] - need)
+        # Below zero: the rest of this episode, which must not count for the next one.
+        extra = self._p["played_s"] - need * EPISODE_END
         self.mark_watched(key)
         # still playing: Netflix autoplays the next one
         nxt = self.data.after(key) if self.data else None
@@ -376,8 +383,27 @@ class ShowTracker:
             self._set(in_progress=nxt.key, started_at=dt_util.utcnow())
             self._p["played_ep"] = list(nxt.key)
             self._p["played_s"] = extra
+            self._p["played_auto"] = True
         self.manager.save()
         return True
+
+    def _clear_playtime(self) -> None:
+        for field in ("played_ep", "played_s", "played_auto"):
+            self._p.pop(field, None)
+
+    def begin(self, key: tuple[int, int]) -> None:
+        """We're starting this episode: keep its playing time only if it's a real resume.
+
+        Time that autoplay booked may just be the tail of the previous episode; carried
+        over night after night, it would add up to an episode nobody watched.
+        """
+        if self._p.get("played_ep") != list(key):
+            self._clear_playtime()
+        elif self._p.get("played_auto"):
+            if self._p.get("played_s", 0.0) < self.runtime(key) * 60 * BEGUN_FRACTION:
+                self._clear_playtime()
+            else:
+                self._p["played_auto"] = False
 
     def identify(self, attrs: dict[str, Any]) -> tuple[int, int] | None:
         """Work out which episode the Apple TV is playing, if it's this show."""
@@ -496,6 +522,9 @@ class UpNextManager:
         for p in self.progress.values():  # <= 0.5.7: per-show volume learning
             for old in ("volume", "volume_mode", "volume_ep"):
                 p.pop(old, None)
+            if "played_auto" not in p:  # <= 0.5.9: may hold minutes of earlier episodes
+                p.pop("played_ep", None)
+                p.pop("played_s", None)
         for sub in self.entry.subentries.values():
             if sub.subentry_type == SUBENTRY_SHOW:
                 self.shows[sub.subentry_id] = ShowTracker(self, sub.subentry_id, dict(sub.data))
@@ -840,6 +869,7 @@ class UpNextManager:
             notes.append(f"Heads up: this is the season {ep.season} finale.")
         await self.async_announce(" ".join(notes))
         # The session starts now, so tracking works even if you take over by hand.
+        show.begin(nxt.episode.key)
         show._set(
             in_progress=nxt.episode.key,
             started_at=dt_util.utcnow(),
